@@ -63,6 +63,9 @@ DEFAULT_SEARCH_API_BASE_URL = "https://sakizuki-danboorusearch.hf.space/api"
 SEARCH_API_SECTION = "danbooru_search_online"
 SEARCH_API_DEFAULTS: dict[str, Any] = {
     "api_base_url": DEFAULT_SEARCH_API_BASE_URL,
+    "api_key": "",
+    "client": "astrbot_plugin_danbooru",
+    "site": "",
     "top_k": 20,
     "limit": 10,
     "popularity_weight": 0.15,
@@ -108,7 +111,13 @@ SEARCH_API_CATEGORIES = {"General", "Artist", "Copyright", "Character", "Meta"}
 
 
 class SearchOnlineError(RuntimeError):
-    """DanbooruSearchOnline 请求在冷启动重试后仍失败。"""
+    """DanbooruSearchOnline 请求失败。"""
+
+
+class SearchAuthError(SearchOnlineError):
+    """只包含可安全展示给用户的鉴权提示。"""
+
+
 
 # 本地可维护数据
 DATA_DIR = Path("data/danbooru")
@@ -255,6 +264,25 @@ class DanbooruPlugin(Star):
             return base
         return f"{base}/{name}"
 
+    def _search_api_headers(self) -> dict[str, str]:
+        headers = self._get_api_headers()
+        config = self._search_api_config()
+        key = str(config.get("api_key") or "").strip()
+        if not key:
+            return headers
+
+        client = str(config.get("client") or "").strip()
+        site = str(config.get("site") or "").strip()
+        if not re.fullmatch(r"[!-~]+", key) or not re.fullmatch(r"[ -~]{1,80}", client):
+            raise SearchAuthError("请检查 DanbooruSearch 的 API Key 和登记的 Client 名称。")
+        headers["Authorization"] = f"Bearer {key}"
+        headers["X-DanbooruSearch-Client"] = client
+        if site:
+            if not re.fullmatch(r"https://[!-~]+", site):
+                raise SearchAuthError("请填写 DanbooruSearch 登记的 HTTPS Site，个人用途请留空。")
+            headers["X-DanbooruSearch-Site"] = site
+        return headers
+
     def _search_api_timeout(self) -> httpx.Timeout:
         seconds = min(180, max(10, self._search_api_int("request_timeout_seconds")))
         return httpx.Timeout(connect=min(20.0, float(seconds)), read=float(seconds), write=20.0, pool=20.0)
@@ -264,13 +292,14 @@ class DanbooruPlugin(Star):
         retries = min(3, max(0, self._search_api_int("cold_start_retries")))
         delay = min(10.0, max(0.0, self._search_api_float("cold_start_retry_delay_seconds")))
         url = self._search_api_endpoint(endpoint)
+        headers = self._search_api_headers()
         last_error: Exception | None = None
         for attempt in range(retries + 1):
             try:
                 async with httpx.AsyncClient(
                     timeout=self._search_api_timeout(),
-                    follow_redirects=True,
-                    headers=self._get_api_headers(),
+                    follow_redirects="Authorization" not in headers,
+                    headers=headers,
                 ) as client:
                     response = await client.post(url, json=body)
                     response.raise_for_status()
@@ -278,6 +307,10 @@ class DanbooruPlugin(Star):
             except httpx.HTTPStatusError as exc:
                 last_error = exc
                 status = exc.response.status_code
+                if status in {401, 403}:
+                    raise SearchAuthError(
+                        "DanbooruSearch 鉴权失败，请管理员检查独立 API Key、Client 和公开服务的 Site。"
+                    ) from exc
                 if status not in {429, 500, 502, 503, 504} or attempt >= retries:
                     break
             except (httpx.TransportError, ValueError, json.JSONDecodeError) as exc:
@@ -700,6 +733,8 @@ class DanbooruPlugin(Star):
         }
         try:
             payload = await self._post_search_online("artists", body)
+        except SearchAuthError as exc:
+            return {"error": str(exc)}
         except SearchOnlineError as exc:
             logger.warning("[Danbooru] 擅长画师接口失败: tags=%r, error=%s", tags, exc)
             return {
@@ -858,6 +893,8 @@ class DanbooruPlugin(Star):
 
             try:
                 candidates = await self._fetch_chinese_candidates(raw_tag)
+            except SearchAuthError:
+                raise
             except SearchOnlineError:
                 return TagLookupResult(input_tag=raw_tag, api_failed=True, source="chinese")
             official, ambiguous, suggestions = self._pick_chinese_official(raw_tag, candidates)
@@ -1597,11 +1634,15 @@ class DanbooruPlugin(Star):
                 event.plain_result("漫画搜索需要至少 1 个普通 tag 额度，请把 max_api_query_terms 调到 1 或更高。")
             )
             return
-        resolution = await self._resolve_user_tags(
-            tag_input,
-            sender_id=sender_id,
-            max_terms_override=max_terms - reserved_terms,
-        )
+        try:
+            resolution = await self._resolve_user_tags(
+                tag_input,
+                sender_id=sender_id,
+                max_terms_override=max_terms - reserved_terms,
+            )
+        except SearchAuthError as exc:
+            await event.send(event.plain_result(str(exc)))
+            return
 
         # 歧义优先：不静默搜图，先引导用户选精确 tag
         if resolution.ambiguous_terms:
@@ -1780,6 +1821,9 @@ class DanbooruPlugin(Star):
             if CJK_RE.search(term):
                 try:
                     candidates = await self._fetch_chinese_candidates(term)
+                except SearchAuthError as exc:
+                    await event.send(event.plain_result(str(exc)))
+                    return
                 except SearchOnlineError:
                     await event.send(
                         event.plain_result(
@@ -1867,10 +1911,9 @@ class DanbooruPlugin(Star):
         if args.casefold() in {"reset", "重置"}:
             try:
                 current = self._search_api_config()
-                api_base_url = current.get("api_base_url", DEFAULT_SEARCH_API_BASE_URL)
-                reset = dict(SEARCH_API_DEFAULTS)
-                reset["api_base_url"] = api_base_url
-                self._save_search_api_config(reset)
+                for key in SEARCH_API_PARAM_SPECS:
+                    current[key] = SEARCH_API_DEFAULTS[key]
+                self._save_search_api_config(current)
             except Exception as exc:
                 logger.exception("[Danbooru] 重置搜索 API 参数失败")
                 await event.send(event.plain_result(f"参数重置失败：{exc}"))
@@ -1936,6 +1979,9 @@ class DanbooruPlugin(Star):
         if CJK_RE.search(keyword) and self._config_bool("enable_chinese_lookup", True):
             try:
                 candidates = await self._fetch_chinese_candidates(keyword)
+            except SearchAuthError as exc:
+                await event.send(event.plain_result(str(exc)))
+                return
             except SearchOnlineError:
                 await event.send(
                     event.plain_result(

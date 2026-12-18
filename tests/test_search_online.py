@@ -4,7 +4,7 @@ import logging
 import sys
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 
 def _install_astrbot_stubs() -> None:
@@ -132,6 +132,73 @@ class ConfidenceTests(unittest.TestCase):
         self.assertFalse(plugin._parse_search_api_param("use_segmentation", "关"))
         with self.assertRaises(ValueError):
             plugin._parse_search_api_param("candidate_limit", "4")
+
+
+class AuthenticationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_both_endpoints_use_separate_credentials(self):
+        plugin = make_plugin(api_key=" search-secret ", client="my-bot", site="https://bot.example")
+        plugin.config.update(danbooru_username="user", danbooru_api_key="image-secret")
+        requests = []
+
+        def handle(request):
+            requests.append(request)
+            return main.httpx.Response(200, json={"results": []})
+
+        client = main.httpx.AsyncClient
+        with patch.object(main.httpx, "AsyncClient", side_effect=lambda **kw: client(
+            transport=main.httpx.MockTransport(handle), **kw
+        )):
+            await plugin._fetch_chinese_candidates("水手服")
+            await plugin._fetch_recommended_artists(["serafuku"])
+        self.assertEqual([r.url.path for r in requests], ["/api/search", "/api/artists"])
+        for request in requests:
+            self.assertEqual(request.headers["Authorization"], "Bearer search-secret")
+            self.assertEqual(request.headers["X-DanbooruSearch-Client"], "my-bot")
+            self.assertEqual(request.headers["X-DanbooruSearch-Site"], "https://bot.example")
+            self.assertNotIn("secret", str(request.url))
+            self.assertNotIn(b"secret", request.content)
+        self.assertNotIn("Authorization", plugin._get_api_headers())
+
+    async def test_legacy_anonymous_and_personal_headers(self):
+        plugin = make_plugin()
+        plugin.config.pop(main.SEARCH_API_SECTION)
+        self.assertEqual(plugin._search_api_headers(), plugin._get_api_headers())
+        plugin = make_plugin(api_key="  ", site="https://bot.example")
+        self.assertEqual(plugin._search_api_headers(), plugin._get_api_headers())
+        headers = make_plugin(api_key="secret")._search_api_headers()
+        self.assertEqual(headers["X-DanbooruSearch-Client"], "astrbot_plugin_danbooru")
+        self.assertNotIn("X-DanbooruSearch-Site", headers)
+
+    async def test_rejected_key_never_retries_or_falls_back(self):
+        plugin = make_plugin(api_key="secret", cold_start_retry_delay_seconds=0)
+        for status in (401, 403):
+            error = main.httpx.HTTPStatusError(
+                "secret", request=main.httpx.Request("POST", main.DEFAULT_SEARCH_API_BASE_URL),
+                response=main.httpx.Response(status),
+            )
+            fake = FakeClient(error=error)
+            with patch.object(main.httpx, "AsyncClient", return_value=fake):
+                result = await plugin._fetch_recommended_artists(["serafuku"])
+            self.assertEqual(len(fake.calls), 1)
+            self.assertIn("鉴权失败", result["error"])
+            self.assertNotIn("secret", result["error"])
+
+    async def test_admin_reset_preserves_private_settings(self):
+        settings = dict(api_key="secret", client="private-client", site="https://bot.example")
+        plugin = make_plugin(**settings, top_k=5)
+        plugin.config = main.AstrBotConfig(plugin.config)
+        event = types.SimpleNamespace(
+            message_str="/danbooru_api_params reset", send=AsyncMock(), plain_result=str,
+        )
+        with patch.object(plugin, "_is_alias_admin", return_value=True):
+            await plugin.danbooru_api_params_command(event)
+        config = plugin.config[main.SEARCH_API_SECTION]
+        self.assertEqual(config["top_k"], main.SEARCH_API_DEFAULTS["top_k"])
+        for key, value in settings.items():
+            self.assertEqual(config[key], value)
+            self.assertNotIn(value, event.send.await_args.args[0])
+            with self.assertRaises(ValueError):
+                plugin._parse_search_api_param(key, "new")
 
 
 class EndpointTests(unittest.IsolatedAsyncioTestCase):

@@ -55,13 +55,31 @@
   "danbooru_search_online": {
     "type": "object",
     "description": "DanbooruSearchOnline API 搜索与画师参数",
-    "hint": "中文 tag 语义检索与 /danbooru_artists 使用。除 API 地址外，也可由管理员通过 /danbooru_api_params 即时修改并持久化。",
+    "hint": "中文 tag 语义检索与 /danbooru_artists 使用。除 API 地址、密钥、Client 和 Site 外，也可由管理员通过 /danbooru_api_params 即时修改并持久化。",
     "items": {
       "api_base_url": {
         "type": "string",
         "description": "API 基础地址",
         "hint": "填写挂载到 /api 的基础地址；插件会自动追加 /search 或 /artists。",
         "default": "https://sakizuki-danboorusearch.hf.space/api"
+      },
+      "api_key": {
+        "type": "string",
+        "description": "DanbooruSearch API Key（标签匹配与画师推荐）",
+        "hint": "https://sakizuki-danboorusearch.hf.space/developer/keys",
+        "default": ""
+      },
+      "client": {
+        "type": "string",
+        "description": "登记的 Client 名称",
+        "hint": "须与密钥登记的 Client 名称完全一致。",
+        "default": "astrbot_plugin_danbooru"
+      },
+      "site": {
+        "type": "string",
+        "description": "公开服务的 HTTPS Site",
+        "hint": "个人使用留空。公开业务填写登记的完整 HTTPS 地址。",
+        "default": ""
       },
       "top_k": {
         "type": "int",
